@@ -1,0 +1,84 @@
+
+import os
+import shutil
+import subprocess
+import tempfile
+import secrets
+
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.middleware.cors import CORSMiddleware
+from starlette.background import BackgroundTask
+from pydantic import BaseModel, Field
+
+app = FastAPI(title="Earshot API - Central IA")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["GET", "POST"],
+    allow_headers=["*"],
+)
+
+class SoundRequest(BaseModel):
+    prompt: str = Field(min_length=3, max_length=500)
+
+@app.get("/")
+def health():
+    return {"status": "online", "service": "Earshot API"}
+
+@app.post("/generate")
+def generate_sound(
+    data: SoundRequest,
+    x_api_key: str = Header(default="")
+):
+    token = os.getenv("EARSHOT_API_TOKEN")
+
+    if not token or not secrets.compare_digest(x_api_key, token):
+        raise HTTPException(status_code=401, detail="Chave inválida")
+
+    executable = shutil.which("earshot")
+    if not executable:
+        raise HTTPException(status_code=500, detail="Earshot não instalado")
+
+    folder = tempfile.mkdtemp(prefix="earshot_")
+    output = os.path.join(folder, "sound.wav")
+
+    try:
+        result = subprocess.run(
+            [
+                executable,
+                "make",
+                data.prompt,
+                "-o",
+                output,
+                "--n",
+                "1",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+
+        if result.returncode != 0 or not os.path.isfile(output):
+            raise HTTPException(
+                status_code=500,
+                detail="Não foi possível gerar o áudio"
+            )
+
+        return FileResponse(
+            output,
+            media_type="audio/wav",
+            filename="earshot.wav",
+            background=BackgroundTask(shutil.rmtree, folder, True),
+        )
+
+    except subprocess.TimeoutExpired:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise HTTPException(status_code=504, detail="Tempo limite excedido")
+    except HTTPException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    except Exception:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise HTTPException(status_code=500, detail="Erro interno")
